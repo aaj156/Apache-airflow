@@ -187,6 +187,13 @@ export const useFilterConfigs = () => {
       label: translate("admin:jobs.columns.executorClass"),
       type: FilterTypes.TEXT,
     },
+    [SearchParamsKeys.FROM_RANGE]: {
+      endKey: SearchParamsKeys.FROM_DATE_LTE,
+      icon: <MdDateRange />,
+      label: translate("common:table.from"),
+      startKey: SearchParamsKeys.FROM_DATE_GTE,
+      type: FilterTypes.DATERANGE,
+    },
     [SearchParamsKeys.GROUP_PATTERN]: {
       hotkeyDisabled: true,
       icon: <FiDatabase />,
@@ -440,6 +447,13 @@ export const useFilterConfigs = () => {
         ...(teamsData?.teams ?? []).map((team) => ({ label: team.name, value: team.name })),
       ],
       type: FilterTypes.SELECT,
+    },
+    [SearchParamsKeys.TO_RANGE]: {
+      endKey: SearchParamsKeys.TO_DATE_LTE,
+      icon: <MdDateRange />,
+      label: translate("common:table.to"),
+      startKey: SearchParamsKeys.TO_DATE_GTE,
+      type: FilterTypes.DATERANGE,
     },
     [SearchParamsKeys.TRIGGERING_USER_NAME_PATTERN]: {
       hotkeyDisabled: true,
