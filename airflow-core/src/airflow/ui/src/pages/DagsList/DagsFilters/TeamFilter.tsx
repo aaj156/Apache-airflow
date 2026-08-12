@@ -28,7 +28,7 @@ type Props = {
 };
 
 export const TeamFilter = ({ onChange, selectedTeams }: Props) => {
-  const { t: translate } = useTranslation("common");
+  const { t: translate } = useTranslation();
   const { data } = useTeamsServiceListTeams({ orderBy: ["name"] });
 
   const options = (data?.teams ?? []).map((team) => ({
