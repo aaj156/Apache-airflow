@@ -29,7 +29,7 @@ type Props = {
 };
 
 export const TriggeredRuns = ({ dagRuns }: Props) => {
-  const { t: translate } = useTranslation("common");
+  const { t: translate } = useTranslation();
 
   if (dagRuns === undefined || dagRuns.length === 0) {
     return undefined;

@@ -44,7 +44,7 @@ export const TagFilter = ({
   tagFilterMode,
   tags,
 }: Props) => {
-  const { t: translate } = useTranslation("common");
+  const { t: translate } = useTranslation();
 
   return (
     <Box flex="0 1 300px" maxWidth="100%" width="300px">
