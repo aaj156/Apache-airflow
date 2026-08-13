@@ -18,14 +18,22 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
+import threading
+import time
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError, URLError
 
 import pytest
 
 from airflow_breeze.utils.constraints_version_check import (
+    PYPI_FETCH_PARALLELISM,
+    PYPI_FETCH_TIMEOUT_SECONDS,
     explain_package_upgrade,
+    fetch_pypi_data,
     get_table_format,
+    iter_pypi_data,
     process_packages,
 )
 
@@ -44,7 +52,7 @@ def _pypi_payload(latest: str, *versions: str) -> bytes:
 def pypi(monkeypatch):
     """Serve every package the same two-release history: pinned 1.0.0, latest 2.0.0."""
 
-    def fake_urlopen(_url):
+    def fake_urlopen(_url, timeout=None):
         response = mock.MagicMock()
         response.read.return_value = _pypi_payload("2.0.0", "1.0.0", "2.0.0")
         return contextlib.nullcontext(response)
@@ -65,6 +73,101 @@ def _run_process_packages(packages, explain_why=True):
         airflow_constraints_mode="constraints",
         github_repository="apache/airflow",
     )
+
+
+def test_pypi_metadata_is_fetched_concurrently(monkeypatch):
+    """A constraints file pins hundreds of packages; fetching them serially is the job's runtime."""
+    in_flight = 0
+    peak = 0
+    lock = threading.Lock()
+
+    def slow_fetch(pkg: str) -> dict:
+        nonlocal in_flight, peak
+        with lock:
+            in_flight += 1
+            peak = max(peak, in_flight)
+        time.sleep(0.05)
+        with lock:
+            in_flight -= 1
+        return {"pkg": pkg}
+
+    monkeypatch.setattr(f"{MODULE}.fetch_pypi_data", slow_fetch)
+
+    results = list(iter_pypi_data([f"pkg-{i}" for i in range(20)]))
+
+    assert results == [{"pkg": f"pkg-{i}"} for i in range(20)]
+    assert 1 < peak <= PYPI_FETCH_PARALLELISM
+
+
+def test_only_one_batch_is_held_in_memory_at_a_time(monkeypatch):
+    """A single project's release history can be tens of MB - all ~770 would not fit."""
+    fetched: list[str] = []
+
+    def fetch(pkg: str) -> dict:
+        fetched.append(pkg)
+        return {"pkg": pkg}
+
+    monkeypatch.setattr(f"{MODULE}.fetch_pypi_data", fetch)
+
+    packages = [f"pkg-{i}" for i in range(PYPI_FETCH_PARALLELISM * 3)]
+    stream = iter_pypi_data(packages)
+    next(stream)
+
+    # Consuming the first result must not have fetched beyond the first batch.
+    assert len(fetched) <= PYPI_FETCH_PARALLELISM
+
+
+def test_a_failed_fetch_is_yielded_against_its_own_package(monkeypatch):
+    def fetch(pkg: str) -> dict:
+        if pkg == "pkg-b":
+            raise URLError("boom")
+        return {"pkg": pkg}
+
+    monkeypatch.setattr(f"{MODULE}.fetch_pypi_data", fetch)
+
+    results = list(iter_pypi_data(["pkg-a", "pkg-b", "pkg-c"]))
+
+    assert results[0] == {"pkg": "pkg-a"}
+    assert isinstance(results[1], URLError)
+    assert results[2] == {"pkg": "pkg-c"}
+
+
+def test_fetch_uses_a_timeout(monkeypatch):
+    """Without one, a stalled PyPI connection hangs the job until the CI job timeout."""
+    calls = {}
+
+    def fake_urlopen(url, timeout=None):
+        calls["url"] = url
+        calls["timeout"] = timeout
+        response = mock.MagicMock()
+        response.read.return_value = _pypi_payload("2.0.0", "2.0.0")
+        return contextlib.nullcontext(response)
+
+    monkeypatch.setattr(f"{MODULE}.urllib.request.urlopen", fake_urlopen)
+
+    fetch_pypi_data("pkg-a")
+
+    assert calls["url"] == "https://pypi.org/pypi/pkg-a/json"
+    assert calls["timeout"] == PYPI_FETCH_TIMEOUT_SECONDS
+
+
+def test_a_failed_package_does_not_stop_the_others(pypi, monkeypatch, capsys):
+    real_fetch = fetch_pypi_data
+
+    def fetch(pkg: str):
+        if pkg == "pkg-b":
+            raise HTTPError("https://pypi.org/pypi/pkg-b/json", 503, "boom", {}, None)  # type: ignore[arg-type]
+        return real_fetch(pkg)
+
+    monkeypatch.setattr(f"{MODULE}.fetch_pypi_data", fetch)
+
+    _, _, _, status_counts = _run_process_packages(
+        [("pkg-a", "2.0.0"), ("pkg-b", "2.0.0"), ("pkg-c", "2.0.0")], explain_why=False
+    )
+
+    assert status_counts["ok"] == 2
+    printed = re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out)
+    assert "Error fetching pkg-b from PyPI: HTTP 503" in printed
 
 
 @mock.patch(f"{MODULE}.explain_package_upgrade", return_value="explanation")
