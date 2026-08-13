@@ -138,6 +138,7 @@
   },
   "filter": "Filter",
   "filters": {
+    "completedAt": "Completed At",
     "durationFrom": "Duration From",
     "durationTo": "Duration To",
     "endTime": "End Time",
