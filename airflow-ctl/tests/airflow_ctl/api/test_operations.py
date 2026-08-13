@@ -27,6 +27,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 from pydantic import BaseModel, ValidationError
+from structlog.testing import capture_logs
 
 from airflowctl.api.client import Client, ClientKind
 from airflowctl.api.datamodels.auth_generated import LoginBody, LoginResponse
@@ -1171,9 +1172,12 @@ class TestDagOperations:
         ],
         ids=["get", "get_details", "update"],
     )
-    @pytest.mark.parametrize("omitted_field", ["is_backfillable", "timetable_periodic"])
+    @pytest.mark.parametrize(
+        ("omitted_field", "expected_default"),
+        [("is_backfillable", False), ("timetable_periodic", False), ("owners", []), ("tags", [])],
+    )
     def test_single_object_response_tolerates_field_an_older_server_omits(
-        self, operation, path, payload_attr, omitted_field
+        self, operation, path, payload_attr, omitted_field, expected_default
     ):
         """A server on an older Airflow line omits fields the generated models declare as required."""
         payload = json.loads(getattr(self, payload_attr).model_dump_json())
@@ -1187,9 +1191,22 @@ class TestDagOperations:
         response = operation(client.dags, self.dag_patch_body)
 
         assert response.dag_id == self.dag_id
-        assert getattr(response, omitted_field) is False
+        assert getattr(response, omitted_field) == expected_default
 
-    def test_single_object_response_warns_about_the_fields_it_fills(self, cap_structlog):
+    def test_collection_response_tolerates_field_an_older_server_omits_from_an_item(self):
+        payload = json.loads(self.dag_collection_response.model_dump_json())
+        del payload["dags"][0]["owners"]
+
+        def handle_request(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == "/api/v2/dags"
+            return httpx.Response(200, json=payload)
+
+        client = make_api_client(transport=httpx.MockTransport(handle_request))
+        response = client.dags.list()
+
+        assert response.dags[0].owners == []
+
+    def test_single_object_response_warns_about_the_fields_it_fills(self):
         payload = json.loads(self.dag_response.model_dump_json())
         del payload["is_backfillable"]
 
@@ -1197,9 +1214,12 @@ class TestDagOperations:
             return httpx.Response(200, json=payload)
 
         client = make_api_client(transport=httpx.MockTransport(handle_request))
-        client.dags.get("dag_id")
+        with capture_logs() as captured:
+            client.dags.get("dag_id")
 
-        assert {"model": "DAGResponse", "fields": ["is_backfillable"]} in cap_structlog
+        assert [
+            (entry["model"], entry["fields"]) for entry in captured if entry["log_level"] == "warning"
+        ] == [("DAGResponse", ["is_backfillable"])]
 
     def test_single_object_response_raises_when_a_present_field_mismatches(self):
         payload = json.loads(self.dag_response.model_dump_json())

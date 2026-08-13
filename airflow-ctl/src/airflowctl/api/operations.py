@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import datetime
 import json
-from typing import TYPE_CHECKING, Any, TypeVar, get_args
+import types
+import typing
+from typing import TYPE_CHECKING, Any, TypeVar, get_args, get_origin
 
 import httpx
 import structlog
@@ -159,12 +161,15 @@ TYPE_DEFAULTS = {
 
 
 def get_field_default(annotation) -> Any:
-    args = get_args(annotation)
-    if args:
-        non_none = [a for a in args if a is not type(None)]
-        if non_none:
-            return get_field_default(non_none[0])
-    return TYPE_DEFAULTS.get(annotation, None)
+    origin = get_origin(annotation)
+    if origin in (typing.Union, types.UnionType):
+        # Unwrap the optional to default on what the field actually holds.
+        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
+        return get_field_default(non_none[0]) if non_none else None
+    # A container defaults to an empty one, never to a default of its item type. Copy it so the
+    # shared TYPE_DEFAULTS entry is never the object a response ends up holding.
+    default = TYPE_DEFAULTS.get(annotation if origin is None else origin)
+    return default.copy() if isinstance(default, (list, dict)) else default
 
 
 def fill_missing_fields(data: dict, model: type[BaseModel]) -> dict:
