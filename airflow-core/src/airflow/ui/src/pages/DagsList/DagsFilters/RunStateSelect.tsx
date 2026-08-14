@@ -16,7 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { HStack, Text } from "@chakra-ui/react";
+import { HStack, Text, type Select as ChakraSelect } from "@chakra-ui/react";
 import { createListCollection } from "@chakra-ui/react/collection";
 import { useTranslation } from "react-i18next";
 import { FiList } from "react-icons/fi";
@@ -31,12 +31,13 @@ type Props = {
   readonly label: string;
   readonly onChange: (value: string | undefined) => void;
   readonly states: ReadonlyArray<RunState>;
+  readonly triggerProps?: ChakraSelect.TriggerProps;
   readonly value: string | undefined;
 };
 
 const ALL_VALUE = "all";
 
-export const RunStateSelect = ({ dataTestId, label, onChange, states, value }: Props) => {
+export const RunStateSelect = ({ dataTestId, label, onChange, states, triggerProps, value }: Props) => {
   const { t: translate } = useTranslation(["dags", "common"]);
 
   const collection = createListCollection({
@@ -57,7 +58,7 @@ export const RunStateSelect = ({ dataTestId, label, onChange, states, value }: P
       value={[value ?? ALL_VALUE]}
       width="fit-content"
     >
-      <Select.Trigger>
+      <Select.Trigger triggerProps={triggerProps}>
         <HStack gap={2} justifyContent="space-between" pe={5} width="full">
           <Text color="fg.muted" whiteSpace="nowrap">
             {label}:
