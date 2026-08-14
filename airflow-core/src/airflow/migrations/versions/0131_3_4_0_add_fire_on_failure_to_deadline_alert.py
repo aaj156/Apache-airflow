@@ -19,9 +19,10 @@
 """
 Add fire_on_failure to deadline_alert.
 
-Revision ID: b4f8c2a1d9e0
+Revision ID: 99c6d886b8ff
 Revises: 76c46545c91e
-Create Date: 2026-07-01 12:00:00.000000
+Create Date: 2026-08-14 20:50:39.056636
+
 """
 
 from __future__ import annotations
@@ -31,7 +32,8 @@ from alembic import op
 
 from airflow.migrations.utils import disable_sqlite_fkeys
 
-revision = "b4f8c2a1d9e0"
+# revision identifiers, used by Alembic.
+revision = "99c6d886b8ff"
 down_revision = "76c46545c91e"
 branch_labels = None
 depends_on = None
