@@ -53,8 +53,14 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/apache/airflow/go-sdk/pkg/api"
 	"github.com/apache/airflow/go-sdk/pkg/execution/genmodels"
@@ -510,7 +516,8 @@ func (p *Plan) decodeArg(
 			"task function %s: %s: nil argument binding", p.fnName, errCtx,
 		)
 	}
-	if err := checkValueType(arg.Schema(), targetType); err != nil {
+	shape, err := checkValueType(arg.Schema(), targetType)
+	if err != nil {
 		return reflect.Value{}, fmt.Errorf("task function %s: %s: %w", p.fnName, errCtx, err)
 	}
 	var source string
@@ -524,7 +531,7 @@ func (p *Plan) decodeArg(
 			"task function %s: %s: unsupported argument binding %T", p.fnName, errCtx, arg,
 		)
 	}
-	v, err := decodeValue(raw, targetType)
+	v, err := decodeValue(raw, targetType, shape)
 	if err != nil {
 		return reflect.Value{}, fmt.Errorf(
 			"task function %s: %s: decoding %s into %s: %w",
@@ -576,14 +583,21 @@ func classifyParam(fnName string, in reflect.Type, index int) (paramPlan, error)
 }
 
 // structParamType reports whether in (after dereferencing one pointer level,
-// matching checkValueType's convention) is a struct, returning that struct type
-// or nil.
+// matching checkValueType's convention) is a struct whose fields bind TaskFlow
+// arguments by name, returning that struct type or nil.
 func structParamType(in reflect.Type) reflect.Type {
 	t := in
 	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 	if t.Kind() != reflect.Struct {
+		return nil
+	}
+	// time.Time is a struct, but it arrives as one formatted string rather than
+	// a bag of named fields. Left in the name-binding path it would claim no
+	// argument at all, so a task whose only data parameter is a timestamp would
+	// silently never receive it.
+	if _, isNative := nativeFormats[t]; isNative {
 		return nil
 	}
 	return t
@@ -647,37 +661,134 @@ func buildStructFields(
 	return fields, nil
 }
 
-// checkValueType verifies the Dag-declared value schema can bind to the Go
-// parameter type. The fragment is open-vocabulary JSON schema, so anything it
-// cannot speak to -- no schema, no plain-string "type" (e.g. a union's
-// ["string","null"]), an unknown type, an `any` parameter -- skips the check and
-// leaves the strict decode to fail on unusable values.
-func checkValueType(schema *genmodels.ArgValueSchema, target reflect.Type) error {
-	if schema == nil {
-		return nil
-	}
-	jsonType, ok := (*schema)["type"].(string)
+// schemaShape is one alternative a value schema allows: its JSON type, the
+// format that pins the wire spelling within that type, and the fragment it came
+// from so a container's element schema can be reached.
+type schemaShape struct {
+	jsonType string
+	format   string
+	fragment map[string]any
+}
+
+// child returns the shape describing a container's elements: "items" for an
+// array, "additionalProperties" for an object.
+func (s schemaShape) child(key string) (schemaShape, bool) {
+	nested, ok := s.fragment[key].(map[string]any)
 	if !ok {
-		return nil
+		return schemaShape{}, false
+	}
+	return shapeOf(nested), true
+}
+
+func shapeOf(fragment map[string]any) schemaShape {
+	jsonType, _ := fragment["type"].(string)
+	format, _ := fragment["format"].(string)
+	return schemaShape{jsonType: jsonType, format: format, fragment: fragment}
+}
+
+// schemaShapes flattens a value schema into the alternatives it allows -- one
+// for a plain fragment, one per branch of an anyOf union -- and reports whether
+// null is among them.
+//
+// ok is false when the fragment says nothing this runtime can act on. JSON
+// schema is open-vocabulary, so that means unconstrained rather than invalid,
+// and the strict decode remains the only guard.
+func schemaShapes(
+	schema *genmodels.ArgValueSchema,
+) (shapes []schemaShape, nullable bool, ok bool) {
+	if schema == nil {
+		return nil, false, false
+	}
+	if branches, isUnion := (*schema)["anyOf"].([]any); isUnion {
+		for _, branch := range branches {
+			fragment, isMap := branch.(map[string]any)
+			if !isMap {
+				return nil, false, false
+			}
+			jsonType, _ := fragment["type"].(string)
+			switch jsonType {
+			case "null":
+				nullable = true
+			case "":
+				// A branch this runtime cannot read makes the whole union
+				// unjudgeable: accepting the others would reject values that
+				// branch permits.
+				return nil, false, false
+			default:
+				shapes = append(shapes, shapeOf(fragment))
+			}
+		}
+		return shapes, nullable, len(shapes) > 0
+	}
+	if _, isString := (*schema)["type"].(string); !isString {
+		return nil, false, false
+	}
+	// genmodels.JsonValue is a defined type, so the generated map needs copying
+	// rather than converting to reach the same shape as an anyOf branch.
+	fragment := make(map[string]any, len(*schema))
+	for k, v := range *schema {
+		fragment[k] = v
+	}
+	return []schemaShape{shapeOf(fragment)}, false, true
+}
+
+// nativeFormats lists the schema formats each Go type that owns its own wire
+// spelling accepts. These are matched on the type itself, ahead of the kind
+// table: time.Time's kind is struct and uuid.UUID's is an array, so the kind
+// table would reject the very values they exist to receive.
+var nativeFormats = map[reflect.Type][]string{
+	timeType:     {"date-time", "date", "time"},
+	durationType: {"duration"},
+	uuidType:     {"uuid"},
+}
+
+// checkValueType verifies the Dag-declared value schema can bind to the Go
+// parameter type, and returns the alternative that matched so the decode knows
+// which spelling to expect -- including, for a container, its elements'.
+//
+// The schema is the source of truth: a Go parameter the Dag's declared type
+// cannot fill fails the task before its body runs, rather than binding a value
+// the author never meant.
+func checkValueType(
+	schema *genmodels.ArgValueSchema,
+	target reflect.Type,
+) (matched schemaShape, err error) {
+	shapes, nullable, ok := schemaShapes(schema)
+	if !ok {
+		return schemaShape{}, nil
+	}
+	if nullable && !isNilableType(target) {
+		return schemaShape{}, fmt.Errorf(
+			"the Dag may pass null for this argument, so Go parameter type %s must be a "+
+				"pointer (or a slice, map or any)",
+			target,
+		)
 	}
 	t := target
 	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 	if t.Kind() == reflect.Interface {
-		return nil
+		return schemaShape{}, nil
 	}
-	// A type that decodes itself maps the schema's JSON type onto its own Go
-	// kind however it likes -- a Python `datetime` ships as a "string" and binds
-	// onto time.Time, whose kind is struct -- so the kind table below cannot
-	// judge it.
-	if implementsUnmarshaler(target) || implementsUnmarshaler(t) {
-		return nil
+	for _, shape := range shapes {
+		if isBindableShape(shape, t) {
+			return shape, nil
+		}
 	}
-	bindable := false
-	switch jsonType {
+	return schemaShape{}, fmt.Errorf(
+		"the Dag declares %s which cannot bind to Go parameter type %s",
+		describeShapes(shapes), target,
+	)
+}
+
+func isBindableShape(shape schemaShape, t reflect.Type) bool {
+	if formats, isNative := nativeFormats[t]; isNative {
+		return slices.Contains(formats, shape.format)
+	}
+	switch shape.jsonType {
 	case "string":
-		bindable = t.Kind() == reflect.String
+		return t.Kind() == reflect.String
 	case "integer":
 		switch t.Kind() {
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
@@ -685,35 +796,53 @@ func checkValueType(schema *genmodels.ArgValueSchema, target reflect.Type) error
 			// Every JSON integer decodes into a Go float, so an int-annotated
 			// stub parameter binds onto one; narrowing is the decode's call.
 			reflect.Float32, reflect.Float64:
-			bindable = true
+			return true
 		}
+		return false
 	case "number":
-		bindable = t.Kind() == reflect.Float32 || t.Kind() == reflect.Float64
+		return t.Kind() == reflect.Float32 || t.Kind() == reflect.Float64
 	case "boolean":
-		bindable = t.Kind() == reflect.Bool
+		return t.Kind() == reflect.Bool
 	case "object":
-		bindable = t.Kind() == reflect.Struct || t.Kind() == reflect.Map
+		return t.Kind() == reflect.Struct || t.Kind() == reflect.Map
 	case "array":
-		bindable = t.Kind() == reflect.Slice || t.Kind() == reflect.Array
+		return t.Kind() == reflect.Slice || t.Kind() == reflect.Array
 	default:
-		// A type keyword this runtime does not recognize; JSON schema is
-		// open-vocabulary, so leave it to the strict decode.
-		return nil
+		// A type keyword this runtime does not recognize; leave it to the decode.
+		return true
 	}
-	if !bindable {
-		return fmt.Errorf(
-			"the Dag declares JSON-schema type %q which cannot bind to Go parameter type %s",
-			jsonType, target,
-		)
+}
+
+// isNilableType reports whether nil can be stored in t, matching the kinds
+// decodeValue accepts a null value for.
+func isNilableType(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Interface:
+		return true
 	}
-	return nil
+	return false
+}
+
+func describeShapes(shapes []schemaShape) string {
+	parts := make([]string, len(shapes))
+	for i, shape := range shapes {
+		parts[i] = fmt.Sprintf("type %q", shape.jsonType)
+		if shape.format != "" {
+			parts[i] += fmt.Sprintf(" format %q", shape.format)
+		}
+	}
+	if len(parts) == 1 {
+		return "JSON-schema " + parts[0]
+	}
+	return "JSON-schema alternatives " + strings.Join(parts, " | ")
 }
 
 // decodeValue decodes a raw value into target. Structs decode strictly, so an
 // unknown or renamed key fails rather than silently leaving a field zero;
 // authors opt into loose decoding by typing the parameter map[string]any or
-// any. A null value is allowed only for a nilable target.
-func decodeValue(raw any, target reflect.Type) (reflect.Value, error) {
+// any. A null value is allowed only for a nilable target. shape is the schema
+// alternative the value arrived under, zero when unconstrained.
+func decodeValue(raw any, target reflect.Type, shape schemaShape) (reflect.Value, error) {
 	out := reflect.New(target)
 
 	if raw == nil {
@@ -727,6 +856,13 @@ func decodeValue(raw any, target reflect.Type) (reflect.Value, error) {
 		}
 	}
 
+	if v, handled, err := decodeNative(raw, target, shape.format); handled {
+		return v, err
+	}
+	if v, handled, err := decodeNativeContainer(raw, target, shape); handled {
+		return v, err
+	}
+
 	blob, err := json.Marshal(raw)
 	if err != nil {
 		return reflect.Value{}, err
@@ -737,6 +873,237 @@ func decodeValue(raw any, target reflect.Type) (reflect.Value, error) {
 		return reflect.Value{}, err
 	}
 	return out.Elem(), nil
+}
+
+// decodeNative fills the Go types whose Python spelling encoding/json cannot
+// read on its own: a date or time-of-day string, and any ISO-8601 duration.
+// handled is false for everything else, leaving the strict JSON path in charge
+// (uuid.UUID needs nothing here -- it unmarshals its own text).
+func decodeNative(
+	raw any,
+	target reflect.Type,
+	format string,
+) (value reflect.Value, handled bool, err error) {
+	t := target
+	isPtr := t.Kind() == reflect.Pointer
+	if isPtr {
+		t = t.Elem()
+	}
+
+	var decoded reflect.Value
+	switch t {
+	case timeType:
+		text, ok := raw.(string)
+		if !ok {
+			return reflect.Value{}, true, fmt.Errorf(
+				"expected a timestamp string, got %T", raw,
+			)
+		}
+		ts, err := parseTemporal(text, format)
+		if err != nil {
+			return reflect.Value{}, true, err
+		}
+		decoded = reflect.ValueOf(ts)
+	case durationType:
+		text, ok := raw.(string)
+		if !ok {
+			// time.Duration is an int64, so a JSON number would decode as a
+			// count of nanoseconds -- almost never what the Dag meant.
+			return reflect.Value{}, true, fmt.Errorf(
+				"expected an ISO-8601 duration string, got %T; a bare number would be "+
+					"read as nanoseconds",
+				raw,
+			)
+		}
+		d, err := parseISO8601Duration(text)
+		if err != nil {
+			return reflect.Value{}, true, err
+		}
+		decoded = reflect.ValueOf(d)
+	default:
+		return reflect.Value{}, false, nil
+	}
+
+	if !isPtr {
+		return decoded, true, nil
+	}
+	out := reflect.New(t)
+	out.Elem().Set(decoded)
+	return out, true, nil
+}
+
+// decodeNativeContainer decodes a slice, array or map whose elements are a Go
+// type that owns its own wire spelling, element by element, so a `list[timedelta]`
+// or `dict[str, datetime]` binds as readily as a top-level one. handled is false
+// for every other container, leaving the strict JSON path in charge.
+func decodeNativeContainer(
+	raw any,
+	target reflect.Type,
+	shape schemaShape,
+) (value reflect.Value, handled bool, err error) {
+	switch target.Kind() {
+	case reflect.Slice, reflect.Array, reflect.Map:
+	default:
+		// Elem() is only defined for the container kinds.
+		return reflect.Value{}, false, nil
+	}
+	elem := target.Elem()
+	if !needsNativeDecode(elem) {
+		return reflect.Value{}, false, nil
+	}
+
+	switch target.Kind() {
+	case reflect.Slice, reflect.Array:
+		elemShape, ok := shape.child("items")
+		if !ok {
+			return reflect.Value{}, false, nil
+		}
+		items, ok := raw.([]any)
+		if !ok {
+			return reflect.Value{}, true, fmt.Errorf("expected an array, got %T", raw)
+		}
+		out := reflect.MakeSlice(reflect.SliceOf(elem), len(items), len(items))
+		for i, item := range items {
+			v, err := decodeValue(item, elem, elemShape)
+			if err != nil {
+				return reflect.Value{}, true, fmt.Errorf("element %d: %w", i, err)
+			}
+			out.Index(i).Set(v)
+		}
+		if target.Kind() == reflect.Slice {
+			return out, true, nil
+		}
+		if len(items) != target.Len() {
+			return reflect.Value{}, true, fmt.Errorf(
+				"expected %d elements for %s, got %d", target.Len(), target, len(items),
+			)
+		}
+		fixed := reflect.New(target).Elem()
+		reflect.Copy(fixed, out)
+		return fixed, true, nil
+
+	case reflect.Map:
+		if target.Key().Kind() != reflect.String {
+			return reflect.Value{}, false, nil
+		}
+		elemShape, ok := shape.child("additionalProperties")
+		if !ok {
+			return reflect.Value{}, false, nil
+		}
+		entries, ok := raw.(map[string]any)
+		if !ok {
+			return reflect.Value{}, true, fmt.Errorf("expected an object, got %T", raw)
+		}
+		out := reflect.MakeMapWithSize(target, len(entries))
+		for key, item := range entries {
+			v, err := decodeValue(item, elem, elemShape)
+			if err != nil {
+				return reflect.Value{}, true, fmt.Errorf("key %q: %w", key, err)
+			}
+			out.SetMapIndex(reflect.ValueOf(key).Convert(target.Key()), v)
+		}
+		return out, true, nil
+	}
+	return reflect.Value{}, false, nil
+}
+
+// needsNativeDecode reports whether t is one of the types encoding/json cannot
+// read from its Python spelling on its own. uuid.UUID is absent deliberately --
+// it unmarshals its own text, nested or not.
+func needsNativeDecode(t reflect.Type) bool {
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t == timeType || t == durationType
+}
+
+// parseTemporal reads the spellings pydantic gives Python's temporal types. A
+// date-time may arrive without an offset, because a naive Python datetime
+// carries no zone; it is read as UTC, matching how Airflow treats naive values.
+func parseTemporal(text, format string) (time.Time, error) {
+	var layouts []string
+	switch format {
+	case "date":
+		layouts = []string{time.DateOnly}
+	case "time":
+		layouts = []string{"15:04:05.999999999Z07:00", "15:04:05.999999999"}
+	default:
+		layouts = []string{time.RFC3339Nano, "2006-01-02T15:04:05.999999999"}
+	}
+	for _, layout := range layouts {
+		if ts, err := time.Parse(layout, text); err == nil {
+			return ts, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("%q is not a valid %s value", text, temporalName(format))
+}
+
+func temporalName(format string) string {
+	if format == "" {
+		return "date-time"
+	}
+	return format
+}
+
+// iso8601Duration matches the spelling pydantic gives a Python timedelta: an
+// optional leading sign, then weeks/days before an optional time part carrying
+// hours, minutes and (possibly fractional) seconds.
+var iso8601Duration = regexp.MustCompile(
+	`^([+-])?P(?:(\d+(?:\.\d+)?)W)?(?:(\d+(?:\.\d+)?)D)?` +
+		`(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?$`,
+)
+
+// calendarDuration matches a duration whose leading component is years or
+// months, which the regex above deliberately excludes.
+var calendarDuration = regexp.MustCompile(`^[+-]?P\d+(?:\.\d+)?[YM]`)
+
+// parseISO8601Duration converts a duration such as "PT5M", "P1DT2H3M4S",
+// "-PT1M30S" or "PT1.5S" into a time.Duration. Years and months are rejected:
+// their length depends on the calendar date they are counted from, so they have
+// no fixed nanosecond value.
+func parseISO8601Duration(text string) (time.Duration, error) {
+	groups := iso8601Duration.FindStringSubmatch(text)
+	if groups == nil {
+		if calendarDuration.MatchString(text) {
+			return 0, fmt.Errorf(
+				"duration %q counts years or months, which have no fixed length; "+
+					"express it in weeks, days, or smaller units",
+				text,
+			)
+		}
+		return 0, fmt.Errorf(
+			"%q is not an ISO-8601 duration (want e.g. \"PT5M\" or \"P1DT2H3M4S\")", text,
+		)
+	}
+
+	units := []time.Duration{
+		7 * 24 * time.Hour, // W
+		24 * time.Hour,     // D
+		time.Hour,          // H
+		time.Minute,        // M
+		time.Second,        // S
+	}
+	var total float64
+	empty := true
+	for i, unit := range units {
+		field := groups[i+2]
+		if field == "" {
+			continue
+		}
+		n, err := strconv.ParseFloat(field, 64)
+		if err != nil {
+			return 0, fmt.Errorf("duration %q: %w", text, err)
+		}
+		total += n * float64(unit)
+		empty = false
+	}
+	if empty {
+		return 0, fmt.Errorf("duration %q carries no components", text)
+	}
+	if groups[1] == "-" {
+		total = -total
+	}
+	return time.Duration(total), nil
 }
 
 // isDecodableType reports whether a value can be JSON-decoded into inType,
@@ -798,6 +1165,10 @@ var (
 
 	jsonUnmarshalerType = reflect.TypeFor[json.Unmarshaler]()
 	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
+
+	timeType     = reflect.TypeFor[time.Time]()
+	durationType = reflect.TypeFor[time.Duration]()
+	uuidType     = reflect.TypeFor[uuid.UUID]()
 )
 
 func isContext(inType reflect.Type) bool {

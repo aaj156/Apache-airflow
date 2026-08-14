@@ -195,6 +195,34 @@ is a registration error rather than a silent whole-value decode. See
 [`ViaStructNoTags`, `ViaStructArgTag`, and `ViaStructUnmatchedArg`](./example/bundle/taskflowbinding/taskflowbinding.go)
 for a full worked example of each field-binding mode — and the unmatched-field case — in isolation.
 
+### Temporal and UUID arguments
+
+The stub's Python annotation is the contract: it decides the JSON-schema `type` and `format` the
+arg-binding spec carries, and the Go runtime binds each one onto the type that owns that spelling.
+
+| Python annotation | wire `format` | Go parameter type |
+| --- | --- | --- |
+| `datetime`, `pendulum.DateTime` | `date-time` | `time.Time` |
+| `date` | `date` | `time.Time` (midnight) |
+| `time` | `time` | `time.Time` (zero date) |
+| `timedelta`, `pendulum.Duration` | `duration` | `time.Duration` |
+| `UUID` | `uuid` | `uuid.UUID` |
+| `int` | `int64` | any `int*`/`uint*`/`float*` |
+
+A formatted string also binds onto a plain Go `string` if the task would rather parse it itself,
+which is the escape hatch for any annotation this table does not cover.
+
+These work nested too: a `list[timedelta]` binds onto `[]time.Duration` and a `dict[str, datetime]`
+onto `map[string]time.Time`, decoded element by element, with a malformed element reported by its
+position or key.
+
+The schema is authoritative in both directions: a Go parameter the Dag's declared type cannot fill
+fails the task before its body runs, rather than binding a value the author never meant. That
+includes a plain `int` argument declared as a Go `time.Duration`, which would otherwise be read as a
+count of nanoseconds. A nullable annotation (`datetime | None`) requires a pointer on the Go side, so
+a `None` the Dag may pass has somewhere to land. See
+[`ViaTemporalArgs`](./example/bundle/taskflowbinding/taskflowbinding.go) for a worked example.
+
 ### Reading the task runtime context
 
 Declare an `sdk.TIRunContext` parameter on a task to read the identifiers and scheduling timestamps of the

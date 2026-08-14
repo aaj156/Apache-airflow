@@ -31,6 +31,8 @@
 //   - ViaFlatMap: one dict decoded whole into a struct.
 //   - ViaStructMap: one dict bound by name onto a struct's map field.
 //   - ViaPlainMap: one dict decoded into a plain map, no struct involved.
+//   - ViaTemporalArgs: a datetime, timedelta and UUID bound onto time.Time,
+//     time.Duration and uuid.UUID.
 //
 // Every ViaStruct* call also binds MakeRegion's XCom onto its region field
 // alongside a literal, so fields are exercised with both argument sources.
@@ -40,6 +42,9 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/apache/airflow/go-sdk/sdk"
 )
@@ -335,4 +340,45 @@ func ViaPlainMap(
 
 	log.InfoContext(ctx, "Bound dict into a plain map", "labels", fmt.Sprint(labels))
 	return map[string]any{"team": labels["team"], "tier": labels["tier"]}, nil
+}
+
+// ViaTemporalArgs is called as
+//
+//	via_temporal_args(when=datetime(2024, 1, 2, 3, 4, 5),
+//	                  window=timedelta(minutes=5),
+//	                  trace_id=UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8"))
+//
+// Each argument crosses as the formatted string its Python annotation implies
+// -- an RFC 3339 timestamp, an ISO-8601 duration, a canonical UUID -- and binds
+// onto the Go type that owns that spelling rather than onto a string the task
+// would have to parse itself.
+func ViaTemporalArgs(
+	ctx sdk.TIRunContext,
+	log *slog.Logger,
+	when time.Time,
+	window time.Duration,
+	traceID uuid.UUID,
+) (any, error) {
+	wantWhen := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
+	if !when.Equal(wantWhen) {
+		return nil, fmt.Errorf("datetime bound incorrectly: when=%s, want %s", when, wantWhen)
+	}
+	if window != 5*time.Minute {
+		return nil, fmt.Errorf("timedelta bound incorrectly: window=%s, want 5m", window)
+	}
+	wantTrace := uuid.MustParse("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+	if traceID != wantTrace {
+		return nil, fmt.Errorf("UUID bound incorrectly: trace_id=%s, want %s", traceID, wantTrace)
+	}
+
+	log.InfoContext(ctx, "Bound temporal arguments",
+		"when", when.Format(time.RFC3339),
+		"window", window.String(),
+		"trace_id", traceID.String(),
+	)
+	return map[string]any{
+		"when":           when.UTC().Format(time.RFC3339),
+		"window_seconds": window.Seconds(),
+		"trace_id":       traceID.String(),
+	}, nil
 }

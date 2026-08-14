@@ -50,6 +50,35 @@ func argSchema(jsonType string) *genmodels.ArgValueSchema {
 	return &s
 }
 
+// temporalSchema builds the formatted-string fragment pydantic emits for a
+// datetime/date/time/timedelta/UUID/bytes annotation.
+func temporalSchema(format string) *genmodels.ArgValueSchema {
+	s := genmodels.ArgValueSchema{"type": "string", "format": format}
+	return &s
+}
+
+// arraySchema builds the fragment pydantic emits for `list[X]`.
+func arraySchema(items map[string]any) *genmodels.ArgValueSchema {
+	s := genmodels.ArgValueSchema{"type": "array", "items": items}
+	return &s
+}
+
+// objectSchema builds the fragment pydantic emits for `dict[str, X]`.
+func objectSchema(values map[string]any) *genmodels.ArgValueSchema {
+	s := genmodels.ArgValueSchema{"type": "object", "additionalProperties": values}
+	return &s
+}
+
+// anyOfSchema builds the union fragment pydantic emits for `X | Y`.
+func anyOfSchema(branches ...map[string]any) *genmodels.ArgValueSchema {
+	alternatives := make([]any, len(branches))
+	for i, b := range branches {
+		alternatives[i] = b
+	}
+	s := genmodels.ArgValueSchema{"anyOf": alternatives}
+	return &s
+}
+
 // fakeXComClient records GetXCom calls and returns preconfigured values.
 // Resolve pulls XComs concurrently, so recording is mutex-guarded.
 type fakeXComClient struct {
@@ -294,6 +323,202 @@ func (s *BindingSuite) TestResolveSelfDecodingLiterals() {
 	s.Equal(3.0, got[2].Interface())
 }
 
+// TestResolveTemporalLiterals covers every temporal spelling the Python side
+// produces, bound onto the Go type that naturally receives it. A naive Python
+// datetime carries no offset, so it is read as UTC.
+func (s *BindingSuite) TestResolveTemporalLiterals() {
+	fn := func(
+		aware time.Time, naive time.Time, day time.Time, clock time.Time, window time.Duration,
+	) error {
+		return nil
+	}
+	got, err := s.resolve(fn, []Arg{
+		LiteralArg{Value: "2024-01-02T03:04:05Z", ValueSchema: temporalSchema("date-time")},
+		LiteralArg{Value: "2024-01-02T03:04:05", ValueSchema: temporalSchema("date-time")},
+		LiteralArg{Value: "2024-01-02", ValueSchema: temporalSchema("date")},
+		LiteralArg{Value: "03:04:05", ValueSchema: temporalSchema("time")},
+		LiteralArg{Value: "P1DT2H3M4S", ValueSchema: temporalSchema("duration")},
+	}, &fakeXComClient{})
+	s.Require().NoError(err)
+	s.Equal(time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC), got[0].Interface())
+	s.Equal(time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC), got[1].Interface(),
+		"an offset-less timestamp is read as UTC")
+	s.Equal(time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC), got[2].Interface())
+	s.Equal(time.Date(0, 1, 1, 3, 4, 5, 0, time.UTC), got[3].Interface())
+	s.Equal(26*time.Hour+3*time.Minute+4*time.Second, got[4].Interface())
+}
+
+// TestSoleTemporalParamStaysFlat: time.Time is a struct, so without an explicit
+// carve-out a task whose only data parameter is a timestamp would take the
+// name-binding path, claim no argument, and silently run with the zero time.
+func (s *BindingSuite) TestSoleTemporalParamStaysFlat() {
+	for name, fn := range map[string]any{
+		"time.Time":  func(when time.Time) error { return nil },
+		"*time.Time": func(when *time.Time) error { return nil },
+	} {
+		s.Run(name, func() {
+			plan := analyze(s, fn)
+			s.False(plan.loneStruct, "a sole timestamp parameter must bind positionally")
+			s.Equal(1, plan.numData)
+		})
+	}
+
+	got, err := s.resolve(
+		func(when time.Time) error { return nil },
+		[]Arg{LiteralArg{Value: "2024-01-02T03:04:05Z", ValueSchema: temporalSchema("date-time")}},
+		&fakeXComClient{},
+	)
+	s.Require().NoError(err)
+	s.Equal(time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC), got[0].Interface())
+}
+
+// TestResolveNestedTemporalContainers: a `list[timedelta]` or
+// `dict[str, datetime]` must bind element by element. encoding/json can read a
+// nested RFC 3339 timestamp but not a duration or a date-only value, so without
+// walking the schema these failed with a raw json error at execution.
+func (s *BindingSuite) TestResolveNestedTemporalContainers() {
+	fn := func(
+		windows []time.Duration,
+		days []time.Time,
+		stamps []time.Time,
+		byName map[string]time.Duration,
+	) error {
+		return nil
+	}
+	got, err := s.resolve(fn, []Arg{
+		LiteralArg{
+			Value:       []any{"PT5M", "P1DT2H"},
+			ValueSchema: arraySchema(map[string]any{"type": "string", "format": "duration"}),
+		},
+		LiteralArg{
+			Value:       []any{"2024-01-02"},
+			ValueSchema: arraySchema(map[string]any{"type": "string", "format": "date"}),
+		},
+		LiteralArg{
+			Value:       []any{"2024-01-02T03:04:05Z"},
+			ValueSchema: arraySchema(map[string]any{"type": "string", "format": "date-time"}),
+		},
+		LiteralArg{
+			Value:       map[string]any{"short": "PT30S"},
+			ValueSchema: objectSchema(map[string]any{"type": "string", "format": "duration"}),
+		},
+	}, &fakeXComClient{})
+	s.Require().NoError(err)
+	s.Equal([]time.Duration{5 * time.Minute, 26 * time.Hour}, got[0].Interface())
+	s.Equal([]time.Time{time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)}, got[1].Interface())
+	s.Equal([]time.Time{time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)}, got[2].Interface())
+	s.Equal(map[string]time.Duration{"short": 30 * time.Second}, got[3].Interface())
+}
+
+// TestResolveNestedTemporalReportsTheBadElement: a malformed element names its
+// position rather than failing the whole argument anonymously.
+func (s *BindingSuite) TestResolveNestedTemporalReportsTheBadElement() {
+	fn := func(windows []time.Duration) error { return nil }
+	_, err := s.resolve(fn, []Arg{
+		LiteralArg{
+			Value:       []any{"PT5M", "nope"},
+			ValueSchema: arraySchema(map[string]any{"type": "string", "format": "duration"}),
+		},
+	}, &fakeXComClient{})
+	if s.Assert().Error(err) {
+		s.Contains(err.Error(), "element 1")
+		s.Contains(err.Error(), "not an ISO-8601 duration")
+	}
+}
+
+// TestResolveNullableTemporalLiteral: a Python `datetime | None` that went
+// unpassed arrives as null and must reach Go as a nil pointer.
+func (s *BindingSuite) TestResolveNullableTemporalLiteral() {
+	nullable := anyOfSchema(
+		map[string]any{"type": "string", "format": "date-time"},
+		map[string]any{"type": "null"},
+	)
+	fn := func(when *time.Time) error { return nil }
+
+	got, err := s.resolve(fn, []Arg{
+		LiteralArg{Value: nil, ValueSchema: nullable, FromDefault: true},
+	}, &fakeXComClient{})
+	s.Require().NoError(err)
+	s.True(got[0].IsNil(), "a null datetime arrives as a nil pointer")
+
+	got, err = s.resolve(fn, []Arg{
+		LiteralArg{Value: "2024-01-02T03:04:05Z", ValueSchema: nullable},
+	}, &fakeXComClient{})
+	s.Require().NoError(err)
+	s.Equal(time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC), got[0].Elem().Interface())
+}
+
+// TestResolveDurationRejectsNumber: time.Duration is an int64, so a JSON number
+// would decode as a nanosecond count -- 300 meaning 300ns, not 300s.
+func (s *BindingSuite) TestResolveDurationRejectsNumber() {
+	fn := func(window time.Duration) error { return nil }
+	_, err := s.resolve(fn, []Arg{
+		LiteralArg{Value: 300, ValueSchema: temporalSchema("duration")},
+	}, &fakeXComClient{})
+	if s.Assert().Error(err) {
+		s.Contains(err.Error(), "would be read as nanoseconds")
+	}
+}
+
+func (s *BindingSuite) TestParseISO8601Duration() {
+	valid := map[string]time.Duration{
+		"PT5M":        5 * time.Minute,
+		"P1DT2H3M4S":  26*time.Hour + 3*time.Minute + 4*time.Second,
+		"-PT1M30S":    -(time.Minute + 30*time.Second),
+		"PT1.5S":      1500 * time.Millisecond,
+		"P2W":         14 * 24 * time.Hour,
+		"P1D":         24 * time.Hour,
+		"PT0S":        0,
+		"+PT10M":      10 * time.Minute,
+		"P1DT2H":      26 * time.Hour,
+		"PT0.000001S": time.Microsecond,
+	}
+	for text, want := range valid {
+		s.Run(text, func() {
+			got, err := parseISO8601Duration(text)
+			s.Require().NoError(err)
+			s.Equal(want, got)
+		})
+	}
+
+	invalid := map[string]string{
+		"P1M":     "no fixed length",
+		"P1Y":     "no fixed length",
+		"-P2M":    "no fixed length",
+		"300":     "not an ISO-8601 duration",
+		"5m":      "not an ISO-8601 duration",
+		"":        "not an ISO-8601 duration",
+		"P":       "carries no components",
+		"PT":      "carries no components",
+		"PT5X":    "not an ISO-8601 duration",
+		"P1DT2H3": "not an ISO-8601 duration",
+	}
+	for text, wantErr := range invalid {
+		s.Run("invalid/"+text, func() {
+			_, err := parseISO8601Duration(text)
+			if s.Assert().Error(err) {
+				s.Contains(err.Error(), wantErr)
+			}
+		})
+	}
+}
+
+func (s *BindingSuite) TestParseTemporalRejectsMalformedValues() {
+	for _, tc := range []struct{ text, format string }{
+		{"not-a-date", "date-time"},
+		{"2024-13-45", "date"},
+		{"99:99:99", "time"},
+		{"2024-01-02", "date-time"},
+	} {
+		s.Run(tc.format+"/"+tc.text, func() {
+			_, err := parseTemporal(tc.text, tc.format)
+			if s.Assert().Error(err) {
+				s.Contains(err.Error(), "is not a valid")
+			}
+		})
+	}
+}
+
 // TestResolveTypedMapParam: a dict argument binds onto a typed map parameter
 // directly. The map is not a struct, so it stays a flat positional parameter
 // rather than taking the sole-struct name-binding path.
@@ -348,39 +573,98 @@ func (s *BindingSuite) TestCheckValueTypeMatrix() {
 		"array-slice-ok":    {argSchema("array"), reflect.TypeFor[[]string](), ""},
 		"array-array-ok":    {argSchema("array"), reflect.TypeFor[[2]int](), ""},
 		"array-vs-map":      {argSchema("array"), reflect.TypeFor[map[string]any](), "cannot bind"},
-		// A nil schema, a fragment without a plain-string "type" (a union or a
-		// keyword-less fragment), an unrecognized type, or an `any` target all
-		// skip the check -- the strict decode still guards the value.
+		// A nil schema, a fragment without a plain-string "type" (the ["string",
+		// "null"] spelling pydantic never emits, or a keyword-less fragment), an
+		// unrecognized type, or an `any` target all skip the check -- the strict
+		// decode still guards the value.
 		"nil-schema-skips":   {nil, reflect.TypeFor[chan int](), ""},
 		"no-type-skips":      {&genmodels.ArgValueSchema{}, reflect.TypeFor[string](), ""},
 		"union-type-skips":   {unionType, reflect.TypeFor[int](), ""},
 		"unknown-type-skips": {argSchema("uuid"), reflect.TypeFor[string](), ""},
 		"any-target-skips":   {argSchema("string"), reflect.TypeFor[any](), ""},
-		// pydantic ships a Python datetime/UUID as a formatted "string"; the Go
-		// types that receive them are a struct and an array, so they are judged
-		// by their own UnmarshalJSON/UnmarshalText rather than by kind.
-		"datetime-to-time": {
-			&genmodels.ArgValueSchema{"type": "string", "format": "date-time"},
-			reflect.TypeFor[time.Time](), "",
+
+		// A Go type that owns its wire spelling is matched on format, not kind:
+		// time.Time is a struct and uuid.UUID an array, so the kind table would
+		// reject the very values they exist to receive.
+		"datetime-to-time":     {temporalSchema("date-time"), reflect.TypeFor[time.Time](), ""},
+		"datetime-to-time-ptr": {temporalSchema("date-time"), reflect.TypeFor[*time.Time](), ""},
+		"date-to-time":         {temporalSchema("date"), reflect.TypeFor[time.Time](), ""},
+		"time-to-time":         {temporalSchema("time"), reflect.TypeFor[time.Time](), ""},
+		"duration-to-duration": {temporalSchema("duration"), reflect.TypeFor[time.Duration](), ""},
+		"uuid-to-uuid":         {temporalSchema("uuid"), reflect.TypeFor[uuid.UUID](), ""},
+		// A formatted string still binds onto a plain Go string verbatim.
+		"datetime-to-string": {temporalSchema("date-time"), reflect.TypeFor[string](), ""},
+
+		// The schema is the source of truth, so a Go native type the Dag's
+		// declared type cannot fill is rejected before the task body runs.
+		"integer-vs-time":      {argSchema("integer"), reflect.TypeFor[time.Time](), "cannot bind"},
+		"plain-string-vs-time": {argSchema("string"), reflect.TypeFor[time.Time](), "cannot bind"},
+		"date-time-vs-uuid": {
+			temporalSchema("date-time"),
+			reflect.TypeFor[uuid.UUID](),
+			"cannot bind",
 		},
-		"datetime-to-time-ptr": {
-			&genmodels.ArgValueSchema{"type": "string", "format": "date-time"},
+		"date-time-vs-slice": {
+			temporalSchema("date-time"),
+			reflect.TypeFor[[]string](),
+			"cannot bind",
+		},
+		// A bare integer onto time.Duration would silently mean nanoseconds.
+		"integer-vs-duration": {
+			argSchema("integer"),
+			reflect.TypeFor[time.Duration](),
+			"cannot bind",
+		},
+		"duration-vs-int64": {
+			temporalSchema("duration"),
+			reflect.TypeFor[int64](),
+			"cannot bind",
+		},
+		// pydantic renders Python bytes as a raw string, not base64, so []byte
+		// would decode garbage; a binary argument takes a Go string.
+		"binary-to-string": {temporalSchema("binary"), reflect.TypeFor[string](), ""},
+		"binary-vs-bytes":  {temporalSchema("binary"), reflect.TypeFor[[]byte](), "cannot bind"},
+
+		// anyOf: the target must satisfy some branch, and a nullable union needs
+		// a Go type that can actually hold null.
+		"anyof-matching-branch": {
+			anyOfSchema(map[string]any{"type": "integer"}, map[string]any{"type": "string"}),
+			reflect.TypeFor[string](), "",
+		},
+		"anyof-no-branch": {
+			anyOfSchema(map[string]any{"type": "integer"}, map[string]any{"type": "string"}),
+			reflect.TypeFor[bool](), "cannot bind",
+		},
+		"anyof-nullable-ptr-ok": {
+			anyOfSchema(
+				map[string]any{"type": "string", "format": "date-time"},
+				map[string]any{"type": "null"},
+			),
 			reflect.TypeFor[*time.Time](), "",
 		},
-		"uuid-to-uuid": {
-			&genmodels.ArgValueSchema{"type": "string", "format": "uuid"},
-			reflect.TypeFor[uuid.UUID](), "",
+		"anyof-nullable-needs-pointer": {
+			anyOfSchema(
+				map[string]any{"type": "string", "format": "date-time"},
+				map[string]any{"type": "null"},
+			),
+			reflect.TypeFor[time.Time](), "must be a pointer",
 		},
-		// time.Duration decodes itself no better than any other int64, so a
-		// Python timedelta's "PT5M" string is still rejected up front.
-		"duration-vs-int64": {
-			&genmodels.ArgValueSchema{"type": "string", "format": "duration"},
-			reflect.TypeFor[time.Duration](), "cannot bind",
+		"anyof-nullable-wrong-type": {
+			anyOfSchema(
+				map[string]any{"type": "string", "format": "date-time"},
+				map[string]any{"type": "null"},
+			),
+			reflect.TypeFor[*int64](), "cannot bind",
+		},
+		// A branch this runtime cannot read makes the whole union unjudgeable.
+		"anyof-unreadable-branch-skips": {
+			anyOfSchema(map[string]any{"type": "string"}, map[string]any{"$ref": "#/x"}),
+			reflect.TypeFor[bool](), "",
 		},
 	}
 	for name, tt := range cases {
 		s.Run(name, func() {
-			err := checkValueType(tt.schema, tt.target)
+			_, err := checkValueType(tt.schema, tt.target)
 			if tt.errContains == "" {
 				s.NoError(err)
 			} else if s.Assert().Error(err) {
@@ -388,6 +672,35 @@ func (s *BindingSuite) TestCheckValueTypeMatrix() {
 			}
 		})
 	}
+}
+
+// TestCheckValueTypeReturnsMatchedFormat: the decode needs the format of the
+// alternative that matched, so a nullable datetime union still decodes as one.
+func (s *BindingSuite) TestCheckValueTypeReturnsMatchedShape() {
+	shape, err := checkValueType(temporalSchema("date-time"), reflect.TypeFor[time.Time]())
+	s.Require().NoError(err)
+	s.Equal("date-time", shape.format)
+
+	// The matched branch of a union, not the first one.
+	shape, err = checkValueType(
+		anyOfSchema(
+			map[string]any{"type": "string", "format": "date-time"},
+			map[string]any{"type": "null"},
+		),
+		reflect.TypeFor[*time.Time](),
+	)
+	s.Require().NoError(err)
+	s.Equal("date-time", shape.format)
+
+	// A container's shape carries the fragment its elements are read from.
+	shape, err = checkValueType(
+		arraySchema(map[string]any{"type": "string", "format": "duration"}),
+		reflect.TypeFor[[]time.Duration](),
+	)
+	s.Require().NoError(err)
+	items, ok := shape.child("items")
+	s.Require().True(ok)
+	s.Equal("duration", items.format)
 }
 
 func (s *BindingSuite) TestResolveTypeMismatchFailsLoudly() {
