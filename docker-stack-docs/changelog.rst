@@ -37,6 +37,7 @@ the Airflow team.
 Airflow 3.4.0
 ~~~~~~~~~~~~~
 
+  * The Docker image base was updated from Debian Bookworm to Debian Trixie.
   * The ``tdsodbc`` package was added to the image so that the FreeTDS ODBC driver
     (``libtdsodbc.so``) is available for connecting to Sybase/TDS databases via ODBC.
 
