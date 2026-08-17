@@ -186,7 +186,7 @@ class BaseAuthManager(Generic[T], LoggingMixin, metaclass=ABCMeta):
         """
         Return the JWTRefreshMiddleware to refresh the Airflow JWT token.
 
-        :important: The JWTRefreshMiddleware should be included in get_fastapi_middlewares()
+        .. warning:: The JWTRefreshMiddleware should be included in get_fastapi_middlewares()
         """
         from airflow.api_fastapi.auth.middlewares.refresh_token import JWTRefreshMiddleware
 
