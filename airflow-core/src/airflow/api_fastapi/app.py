@@ -40,6 +40,8 @@ from airflow.exceptions import AirflowConfigException
 from airflow.utils.providers_configuration_loader import providers_configuration_loaded
 
 if TYPE_CHECKING:
+    from fastapi import Request
+    
     from airflow.api_fastapi.auth.managers.base_auth_manager import BaseAuthManager
 
 API_BASE_URL = conf.get("api", "base_url", fallback="")
@@ -60,7 +62,7 @@ def get_cookie_path() -> str:
     return API_ROOT_PATH or "/"
 
 
-def request_cookie_is_secure(request) -> bool:
+def request_cookie_is_secure(request: Request) -> bool:
     """
     Return whether a FastAPI request cookie should be tagged as HTTP secure.
 
