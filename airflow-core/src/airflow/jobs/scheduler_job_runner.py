@@ -41,6 +41,7 @@ from sqlalchemy import (
     case,
     cast as sql_cast,
     delete,
+    exc,
     exists,
     func,
     inspect,
@@ -357,6 +358,10 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
         self._multi_team = conf.getboolean("core", "multi_team")
         self._dag_tags_in_metrics = conf.getboolean("metrics", "dag_tags_in_metrics", fallback=False)
         self._max_partition_dag_runs_per_loop = MAX_PARTITION_DAG_RUNS_PER_LOOP
+        # Edge-triggers the "partition Dag run cap reached" audit Log row: True once that row
+        # has been committed for the current backlog episode, reset to False once the backlog
+        # drains below the cap.
+        self._partition_cap_backlog_reported = False
         self._dag_id_to_team_name: dict[str, str | None] = {}
 
         self.executors: list[BaseExecutor] = executors if executors else ExecutorLoader.init_executors()
@@ -2250,6 +2255,11 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
         # loses. The `id` tiebreaker on `order_by` keeps LIMIT deterministic when
         # two APDRs share a `created_at` under bulk asset-event ingestion.
         # SQLite is single-writer and silently drops `FOR UPDATE`, which is fine.
+        # The fetch is capped at `cap` rows. When it comes back full, we can't tell from the
+        # fetch alone whether that's the entire backlog or just this tick's slice of a larger
+        # one, so we pay for a separate lock-free `count()` query in that case only — trading
+        # an occasional extra read for not locking rows this process won't claim, and for a
+        # real number to report in logs/audit instead of the capped fetch size.
         pending_apdrs = session.scalars(
             with_row_locks(
                 select(AssetPartitionDagRun)
@@ -2268,6 +2278,83 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
         ).all()
         if not pending_apdrs:
             return set()
+
+        if len(pending_apdrs) >= self._max_partition_dag_runs_per_loop:
+            backlog_total = (
+                session.scalar(
+                    select(func.count())
+                    .select_from(AssetPartitionDagRun)
+                    .join(DagModel, DagModel.dag_id == AssetPartitionDagRun.target_dag_id)
+                    .where(
+                        AssetPartitionDagRun.created_dag_run_id.is_(None),
+                        DagModel.is_stale.is_(False),
+                    )
+                )
+                or 0
+            )
+            # Distinct dag_ids across the *whole* backlog, not just this tick's oldest-cap
+            # slice (`pending_apdrs`) — a Dag whose partitions haven't reached the front of
+            # the FIFO queue yet would otherwise be missing from the log/audit row until its
+            # turn comes up. Same WHERE clause as the count query above so the two never drift.
+            backlog_dag_ids = set(
+                session.scalars(
+                    select(AssetPartitionDagRun.target_dag_id)
+                    .join(DagModel, DagModel.dag_id == AssetPartitionDagRun.target_dag_id)
+                    .where(
+                        AssetPartitionDagRun.created_dag_run_id.is_(None),
+                        DagModel.is_stale.is_(False),
+                    )
+                    .distinct()
+                )
+            )
+        else:
+            backlog_total = len(pending_apdrs)
+            self._partition_cap_backlog_reported = False
+
+        if backlog_total > self._max_partition_dag_runs_per_loop:
+            self.log.warning(
+                (
+                    "Reached the per-tick cap on pending partitioned Dag runs; the remaining backlog "
+                    "will be evaluated over subsequent scheduler ticks"
+                ),
+                cap=self._max_partition_dag_runs_per_loop,
+                backlog_total=backlog_total,
+                dag_ids=backlog_dag_ids,
+            )
+            # Edge-trigger the audit row: a persistent backlog re-hits this branch every tick,
+            # and writing a `Log` row that often would flood the audit table. Write it once per
+            # backlog episode; `_partition_cap_backlog_reported` is cleared below once the
+            # backlog drains.
+            if not self._partition_cap_backlog_reported:
+                # A separate, independently-committed session is required here: the caller
+                # (`_create_dagruns_for_dags`) runs under `@retry_db_transaction`, which rolls
+                # back *session* on a `DBAPIError` — sharing that transaction would silently
+                # discard this audit row along with the rest of the tick's work.
+                # Invariant: this must run before *session* makes any writes this tick, or the
+                # new connection's commit can lock-contend with it on SQLite.
+                try:
+                    with create_session(scoped=False) as audit_session:
+                        audit_session.add(
+                            Log(
+                                event="partition Dag run cap reached",
+                                extra=(
+                                    f"The scheduler evaluated {len(pending_apdrs)} pending partitioned Dag "
+                                    f"runs this tick, reaching the internal per-tick cap of "
+                                    f"{self._max_partition_dag_runs_per_loop}. The remaining backlog will "
+                                    f"be evaluated over subsequent ticks. A total of {backlog_total} "
+                                    f"partitioned Dag runs are currently eligible and pending across "
+                                    f"ticks. Affected dag_ids: {', '.join(backlog_dag_ids)}."
+                                ),
+                            )
+                        )
+                except (DBAPIError, exc.TimeoutError):
+                    # Purely observational — must not fail or retry the tick's actual DagRun
+                    # creation work. Leave the flag False so the next tick retries the write.
+                    self.log.warning("Failed to write the partition Dag run cap audit Log row", exc_info=True)
+                else:
+                    self._partition_cap_backlog_reported = True
+        else:
+            self._partition_cap_backlog_reported = False
 
         # Pre-fetch all required serialized Dags in one query. The same map
         # serves the stale-version cleanup below and the downstream rollup
