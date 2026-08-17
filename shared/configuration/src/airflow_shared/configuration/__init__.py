@@ -22,7 +22,9 @@ from __future__ import annotations
 __all__ = [
     "AirflowConfigException",
     "AirflowConfigParser",
+    "parse_and_validate_port",
 ]
 
+from .connection import parse_and_validate_port
 from .exceptions import AirflowConfigException
 from .parser import AirflowConfigParser
