@@ -54,6 +54,49 @@ export const getRedirectPath = (targetPath: string): string => {
 export const getNextHref = (location: Pick<Location, "hash" | "pathname" | "search">): string =>
   `${location.pathname}${location.search}${location.hash}`;
 
+type RouteMatch = {
+  readonly handle: unknown;
+  readonly params: Record<string, string | undefined>;
+};
+
+type TabRouteHandle = {
+  readonly entity: string;
+  readonly tab?: string;
+};
+
+const isTabRouteHandle = (handle: unknown): handle is TabRouteHandle =>
+  typeof handle === "object" &&
+  handle !== null &&
+  "entity" in handle &&
+  typeof handle.entity === "string" &&
+  (!("tab" in handle) || typeof handle.tab === "string");
+
+export const getTabPath = (matches: Array<RouteMatch>, entities: Array<string> | string): string => {
+  const targetEntities = new Set(Array.isArray(entities) ? entities : [entities]);
+  const tabMatch = [...matches]
+    .reverse()
+    .find(
+      (match) =>
+        isTabRouteHandle(match.handle) &&
+        targetEntities.has(match.handle.entity) &&
+        match.handle.tab !== undefined,
+    );
+
+  if (
+    tabMatch?.handle === undefined ||
+    !isTabRouteHandle(tabMatch.handle) ||
+    tabMatch.handle.tab === undefined
+  ) {
+    return "";
+  }
+
+  if (tabMatch.handle.tab === "") {
+    return "";
+  }
+
+  return `/${tabMatch.handle.tab}`;
+};
+
 export const getTaskInstanceAdditionalPath = (pathname: string): string => {
   const subRoutes = taskInstanceRoutes.flatMap((route) => {
     if (route.path !== undefined) {

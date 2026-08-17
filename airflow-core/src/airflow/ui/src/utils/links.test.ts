@@ -24,9 +24,51 @@ import {
   buildTaskInstanceUrl,
   getNextHref,
   getSafeExternalUrl,
+  getTabPath,
   getTaskInstanceAdditionalPath,
   getTaskInstanceLink,
 } from "./links";
+
+const getDagMatches = (tab: string) => [{ handle: { entity: "dag", tab }, params: { dagId: "example" } }];
+
+describe("getTabPath", () => {
+  it.each(["", "runs", "tasks", "calendar", "backfills", "events", "code", "details"])(
+    "preserves the %s Dag tab",
+    (tab) => {
+      expect(getTabPath(getDagMatches(tab), "dag")).toBe(tab === "" ? "" : `/${tab}`);
+    },
+  );
+
+  it("supports more than one compatible entity", () => {
+    expect(
+      getTabPath(
+        [{ handle: { entity: "task", tab: "events" }, params: { taskId: "task_1" } }],
+        ["task", "task-instance"],
+      ),
+    ).toBe("/events");
+  });
+
+  it.each([
+    { matches: [] },
+    { matches: [{ handle: { entity: "asset", tab: "events" }, params: { assetId: "1" } }] },
+    { matches: [{ handle: { entity: "task", tab: "details" }, params: { taskId: "task_1" } }] },
+    { matches: [{ handle: { entity: "dag" }, params: { dagId: "example" } }] },
+    {
+      matches: [{ handle: { entity: "dag", tab: 42 }, params: { dagId: "example" } }],
+    },
+    {
+      matches: [{ handle: undefined, params: { dagId: "example" } }],
+    },
+    {
+      matches: [{ handle: { entity: 42, tab: "details" }, params: { dagId: "example" } }],
+    },
+    {
+      matches: [{ handle: null, params: { dagId: "example" } }],
+    },
+  ])("does not preserve unmatched or non-Dag routes", (matches) => {
+    expect(getTabPath(matches.matches, "dag")).toBe("");
+  });
+});
 
 describe("getTaskInstanceLink", () => {
   const testCases = [
