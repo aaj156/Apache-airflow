@@ -41,7 +41,7 @@ from airflow.utils.providers_configuration_loader import providers_configuration
 
 if TYPE_CHECKING:
     from fastapi import Request
-    
+
     from airflow.api_fastapi.auth.managers.base_auth_manager import BaseAuthManager
 
 API_BASE_URL = conf.get("api", "base_url", fallback="")
